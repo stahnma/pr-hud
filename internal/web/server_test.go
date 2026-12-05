@@ -318,3 +318,24 @@ func TestAuthorURL(t *testing.T) {
 		}
 	}
 }
+
+func TestRefreshErrorBanner(t *testing.T) {
+	s := New(hud.NewStore(fakeFetcher{}, hud.Options{Interval: time.Hour}, quietLog), quietLog)
+	v := hud.BuildView(&hud.Snapshot{User: "me", FetchedAt: time.Now()})
+	render := func(d pageData) string {
+		var b strings.Builder
+		if err := s.tmpl.ExecuteTemplate(&b, "index.html", d); err != nil {
+			t.Fatal(err)
+		}
+		return b.String()
+	}
+
+	body := render(pageData{Tab: tabRepos, View: &v, RefreshError: "github: 502 Bad Gateway"})
+	if strings.Contains(body, `class="banner"`) || !strings.Contains(body, "retrying soon") {
+		t.Error("a failure with fresh data should show a quiet hint, not a banner")
+	}
+	body = render(pageData{Tab: tabRepos, View: &v, RefreshError: "github: 502 Bad Gateway", Stale: true})
+	if !strings.Contains(body, `class="banner">Last refresh failed: github: 502 Bad Gateway`) {
+		t.Error("stale data should show the failure banner")
+	}
+}

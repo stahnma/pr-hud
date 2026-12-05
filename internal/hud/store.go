@@ -20,10 +20,17 @@ const (
 )
 
 const (
-	refreshTimeout = 2 * time.Minute
+	// refreshTimeout leaves room for the GitHub client's retries.
+	refreshTimeout = 3 * time.Minute
 	// minRefreshGap stops manual refreshes from hammering the API: a request
 	// arriving within this long of the last completed refresh reuses it.
 	minRefreshGap = 10 * time.Second
+	// failRetryBase is the wait before trying again after a failed
+	// refresh. It doubles with each further failure, up to the interval.
+	failRetryBase = 30 * time.Second
+	// minStaleAfter is the least time data must go unrefreshed before it
+	// counts as stale.
+	minStaleAfter = 5 * time.Minute
 )
 
 // Fetcher is the subset of the GitHub client the store needs.
@@ -84,14 +91,30 @@ func (s *Store) State() (*Snapshot, error) {
 	return s.snap, s.lastErr
 }
 
+// Stale reports whether snap is too old to show without a warning: it is
+// missing, or refreshes have been failing for well over an interval. A
+// refresh failure that a retry is likely to fix leaves the data fresh.
+func (s *Store) Stale(snap *Snapshot) bool {
+	return snap == nil || time.Since(snap.FetchedAt) > max(2*s.opt.Interval, minStaleAfter)
+}
+
 // Run refreshes immediately and then on every interval until ctx is done.
+// After a failure it tries again sooner, backing off up to the interval.
 func (s *Store) Run(ctx context.Context) {
-	t := time.NewTicker(s.opt.Interval)
-	defer t.Stop()
+	failures := 0
 	for {
-		s.Refresh(ctx)
+		wait := s.opt.Interval
+		if err := s.Refresh(ctx); err != nil {
+			wait = min(failRetryBase<<min(failures, 10), s.opt.Interval)
+			failures++
+			s.log.Info("retrying refresh", "in", wait, "failures", failures)
+		} else {
+			failures = 0
+		}
+		t := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
 		case <-t.C:
 		}
