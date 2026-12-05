@@ -232,3 +232,25 @@ func TestBuildViewCI(t *testing.T) {
 		t.Errorf("summary = %+v", v.Summary)
 	}
 }
+
+func TestStoreStale(t *testing.T) {
+	s := NewStore(&fakeFetcher{}, Options{Interval: 15 * time.Minute}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	for _, c := range []struct {
+		snap *Snapshot
+		want bool
+	}{
+		{nil, true},
+		{&Snapshot{FetchedAt: time.Now().Add(-20 * time.Minute)}, false}, // one missed refresh
+		{&Snapshot{FetchedAt: time.Now().Add(-31 * time.Minute)}, true},
+	} {
+		if got := s.Stale(c.snap); got != c.want {
+			t.Errorf("Stale(%v) = %v, want %v", c.snap, got, c.want)
+		}
+	}
+
+	// Short intervals still allow a few minutes of retries.
+	s = NewStore(&fakeFetcher{}, Options{Interval: time.Minute}, nil)
+	if s.Stale(&Snapshot{FetchedAt: time.Now().Add(-3 * time.Minute)}) {
+		t.Error("3m-old data stale with a 1m interval")
+	}
+}

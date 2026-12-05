@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 type gqlRequest struct {
@@ -313,5 +315,80 @@ func TestOwnerReposToleratesHiddenCheckSuites(t *testing.T) {
 	if _, err := c.OwnerRepos(context.Background(), "me", OwnerOptions{IncludePrivate: true}); err == nil ||
 		!strings.Contains(err.Error(), "(at repositoryOwner.repositories.nodes.0.defaultBranchRef)") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+const gatewayPage = "<html>\n<head><title>502 Bad Gateway</title></head>\n<body><center><h1>502 Bad Gateway</h1></center></body>\n</html>"
+
+// flakyServer fails the first failures requests with an nginx-style 502 page,
+// then answers with handle. It records the page size of each request.
+func flakyServer(t *testing.T, failures int, handle func(req gqlRequest) string) (*Client, *[]any) {
+	t.Helper()
+	var sizes []any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req gqlRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatal(err)
+		}
+		sizes = append(sizes, req.Variables["first"])
+		if len(sizes) <= failures {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusBadGateway)
+			w.Write([]byte(gatewayPage))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(handle(req)))
+	}))
+	t.Cleanup(srv.Close)
+	c := New(srv.URL, "tok")
+	c.backoff = make([]time.Duration, len(defaultBackoff))
+	return c, &sizes
+}
+
+func TestOwnerReposRetriesGatewayErrorsWithSmallerPages(t *testing.T) {
+	c, sizes := flakyServer(t, 3, func(req gqlRequest) string {
+		if req.Variables["cursor"] == "c1" {
+			return pageTwo
+		}
+		return pageOne
+	})
+	repos, err := c.OwnerRepos(context.Background(), "me", OwnerOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(repos) != 2 {
+		t.Errorf("repos = %+v", repos)
+	}
+	// Three failures shrink the page; the next page keeps the smaller size.
+	want := []any{25.0, 25.0, 10.0, 5.0, 5.0}
+	if !slices.Equal(*sizes, want) {
+		t.Errorf("page sizes = %v, want %v", *sizes, want)
+	}
+}
+
+func TestGatewayErrorGivesUpWithoutHTML(t *testing.T) {
+	c, sizes := flakyServer(t, 100, func(gqlRequest) string { return "" })
+	_, err := c.Viewer(context.Background())
+	if err == nil || err.Error() != "github: 502 Bad Gateway" {
+		t.Errorf("err = %v", err)
+	}
+	if got := len(*sizes); got != 1+len(defaultBackoff) {
+		t.Errorf("made %d requests, want %d", got, 1+len(defaultBackoff))
+	}
+}
+
+func TestClientErrorsAreNotRetried(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		http.Error(w, `{"message":"Bad credentials"}`, http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	if _, err := New(srv.URL, "bad").Viewer(context.Background()); err == nil {
+		t.Fatal("expected error")
+	}
+	if calls != 1 {
+		t.Errorf("made %d requests, want 1", calls)
 	}
 }

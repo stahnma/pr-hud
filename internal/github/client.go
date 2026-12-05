@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -67,10 +68,10 @@ fragment RepoFields on Repository {
 }` + prFragment + branchCIFragment
 
 const ownerReposQuery = `
-query($login: String!, $cursor: String, $isFork: Boolean, $privacy: RepositoryPrivacy) {
+query($login: String!, $first: Int!, $cursor: String, $isFork: Boolean, $privacy: RepositoryPrivacy) {
   rateLimit { remaining resetAt }
   repositoryOwner(login: $login) {
-    repositories(first: 50, after: $cursor, ownerAffiliations: [OWNER], isFork: $isFork, privacy: $privacy) {
+    repositories(first: $first, after: $cursor, ownerAffiliations: [OWNER], isFork: $isFork, privacy: $privacy) {
       pageInfo { hasNextPage endCursor }
       nodes { ...RepoFields }
     }
@@ -90,11 +91,24 @@ query($q: String!, $cursor: String) {
 // maxSearchPages caps how many pages of search results are fetched.
 const maxSearchPages = 10
 
+// ownerPageSizes is how many repos OwnerRepos asks for per page, by attempt.
+// Each repo pulls in its PRs and default-branch check suites, so a full page
+// is an expensive query, and GitHub answers queries that run too long with a
+// bare 502 or 504. Retries after such a failure ask for smaller pages, and
+// the rest of that listing keeps the smaller size.
+var ownerPageSizes = []int{25, 25, 10, 5}
+
+// defaultBackoff is how long to wait before each retry of a transient
+// failure. Its length is the number of retries.
+var defaultBackoff = []time.Duration{time.Second, 3 * time.Second, 8 * time.Second}
+
 // Client talks to the GitHub GraphQL API.
 type Client struct {
 	url   string
 	token string
 	http  *http.Client
+	// backoff is the wait before each retry of a transient failure.
+	backoff []time.Duration
 
 	mu        sync.Mutex
 	rateLimit RateLimit
@@ -103,9 +117,10 @@ type Client struct {
 // New returns a client for the GraphQL endpoint at url.
 func New(url, token string) *Client {
 	return &Client{
-		url:   url,
-		token: token,
-		http:  &http.Client{Timeout: 60 * time.Second},
+		url:     url,
+		token:   token,
+		http:    &http.Client{Timeout: 60 * time.Second},
+		backoff: defaultBackoff,
 	}
 }
 
@@ -147,6 +162,7 @@ func (c *Client) OwnerRepos(ctx context.Context, login string, opt OwnerOptions)
 	}
 
 	var repos []Repo
+	pageSize := ownerPageSizes[0]
 	for {
 		var data struct {
 			RateLimit       *gqlRateLimit
@@ -160,7 +176,11 @@ func (c *Client) OwnerRepos(ctx context.Context, login string, opt OwnerOptions)
 				}
 			}
 		}
-		errs, err := c.query(ctx, ownerReposQuery, vars, &data)
+		errs, err := c.queryRetry(ctx, func(attempt int) (string, map[string]any) {
+			pageSize = min(pageSize, ownerPageSizes[min(attempt, len(ownerPageSizes)-1)])
+			vars["first"] = pageSize
+			return ownerReposQuery, vars
+		}, &data)
 		if err != nil {
 			return nil, err
 		}
@@ -343,9 +363,66 @@ func withoutHiddenCheckSuites(errs []gqlError) []gqlError {
 	return out
 }
 
-// query runs a GraphQL query and decodes "data" into out. GraphQL errors that
-// came back alongside data are returned for the caller to judge.
+// query runs a GraphQL query and decodes "data" into out, retrying transient
+// failures. GraphQL errors that came back alongside data are returned for the
+// caller to judge.
 func (c *Client) query(ctx context.Context, q string, vars map[string]any, out any) ([]gqlError, error) {
+	return c.queryRetry(ctx, func(int) (string, map[string]any) { return q, vars }, out)
+}
+
+// queryRetry is query with the request rebuilt for each attempt (0 is the
+// first), so a retry can ask for less.
+func (c *Client) queryRetry(ctx context.Context, build func(attempt int) (string, map[string]any), out any) ([]gqlError, error) {
+	for attempt := 0; ; attempt++ {
+		q, vars := build(attempt)
+		errs, err := c.queryOnce(ctx, q, vars, out)
+		if err == nil || attempt >= len(c.backoff) || !isTransient(ctx, err) {
+			return errs, err
+		}
+		t := time.NewTimer(c.backoff[attempt])
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, err
+		case <-t.C:
+		}
+	}
+}
+
+// statusError is a non-200 response from GitHub.
+type statusError struct {
+	code   int
+	status string
+	body   string
+}
+
+func (e *statusError) Error() string {
+	if e.body == "" {
+		return "github: " + e.status
+	}
+	return "github: " + e.status + ": " + e.body
+}
+
+// isTransient reports whether err is worth retrying: a gateway error, which
+// is how GitHub answers a query that ran too long or a brief outage, or a
+// network failure. Running out of time on ctx is not transient.
+func isTransient(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var se *statusError
+	if errors.As(err, &se) {
+		switch se.code {
+		case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+		return false
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
+func (c *Client) queryOnce(ctx context.Context, q string, vars map[string]any, out any) ([]gqlError, error) {
 	body, err := json.Marshal(map[string]any{"query": q, "variables": vars})
 	if err != nil {
 		return nil, err
@@ -365,8 +442,14 @@ func (c *Client) query(ctx context.Context, q string, vars map[string]any, out a
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("github: %s: %s", resp.Status, bytes.TrimSpace(snippet))
+		se := &statusError{code: resp.StatusCode, status: resp.Status}
+		// Keep JSON bodies, which explain the error; gateway errors come
+		// with an HTML page that only repeats the status.
+		if !strings.Contains(resp.Header.Get("Content-Type"), "html") {
+			snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+			se.body = string(bytes.TrimSpace(snippet))
+		}
+		return nil, se
 	}
 
 	var env struct {

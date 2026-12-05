@@ -102,6 +102,9 @@ footer { margin-top: 12px; color: var(--muted); font-size: 12px; text-align: cen
       <span>@{{.User}}</span>
       <span title="{{abs .FetchedAt}}">refreshed {{ago .FetchedAt}}</span>
     {{end}}
+    {{if and $.RefreshError (not $.Stale)}}
+      <span title="Last refresh failed: {{$.RefreshError}}">· retrying soon</span>
+    {{end}}
     <form method="post" action="/refresh">
       <input type="hidden" name="tab" value="{{.Tab}}">
       <button type="submit">Refresh now</button>
@@ -109,7 +112,7 @@ footer { margin-top: 12px; color: var(--muted); font-size: 12px; text-align: cen
   </div>
 </header>
 
-{{if .RefreshError}}
+{{if and .RefreshError .Stale}}
 <div class="banner">Last refresh failed: {{.RefreshError}}{{with .View}} (showing data from {{ago .FetchedAt}}){{end}}</div>
 {{end}}
 

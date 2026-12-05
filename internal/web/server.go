@@ -68,9 +68,12 @@ const (
 var tabPaths = map[string]string{tabRepos: "/", tabAuthored: "/authored", tabCI: "/ci"}
 
 type pageData struct {
-	Tab          string
-	View         *hud.View
+	Tab  string
+	View *hud.View
+	// RefreshError is the last refresh's error, shown as a banner only when
+	// the data is Stale; otherwise a retry is expected to fix it.
 	RefreshError string
+	Stale        bool
 }
 
 func (s *Server) page(tab string) http.HandlerFunc {
@@ -83,6 +86,7 @@ func (s *Server) render(w http.ResponseWriter, tab string) {
 	if lastErr != nil {
 		data.RefreshError = lastErr.Error()
 	}
+	data.Stale = s.store.Stale(snap)
 	if snap != nil {
 		v := hud.BuildView(snap)
 		data.View = &v
@@ -109,7 +113,7 @@ func (s *Server) refreshForm(w http.ResponseWriter, r *http.Request) {
 
 // refresh runs a refresh that survives the client going away.
 func (s *Server) refresh(r *http.Request) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 4*time.Minute)
 	defer cancel()
 	return s.store.Refresh(ctx)
 }
